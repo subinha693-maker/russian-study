@@ -3,7 +3,8 @@ import { Pad } from './pad.js';
 import { buildQueue, nextProgress, INTERVAL_LABEL, BOXES } from './leitner.js';
 import { scopeWords, buildQuiz, orderWords, questionCount, shuffle, MASTERED_BOX } from './quiz.js';
 import { graders, getGrader } from './grader.js';
-import { ask, askText, notice, showExport, showImport } from './ui.js';
+import { ask, askText, notice, showExport, showImport, openModal } from './ui.js';
+import { readSpreadsheet, rowsToWords } from './sheet.js';
 import { streakInfo, dateKey, addDays, parseKey } from './streak.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -515,6 +516,135 @@ $('#btn-quit').addEventListener('click', () => {
 
 function stripStress(s) { return s.normalize('NFD').replace(/́/g, '').normalize('NFC'); }
 
+/* ---------------- 엑셀·CSV로 단어 추가 ---------------- */
+const normRu = s => stripStress(String(s)).toLowerCase().replace(/\s+/g, ' ').trim();
+
+async function importSpreadsheet(file) {
+  let book;
+  try { book = await readSpreadsheet(file); }
+  catch (e) { return notice(e.message || '파일을 읽지 못했어요.'); }
+  const sheets = book.sheets.map(s => ({ name: s.name, ...rowsToWords(s.rows) })).filter(s => s.words.length);
+  if (!sheets.length) return notice('파일에서 단어를 찾지 못했어요. 첫 번째 열에 러시아어, 두 번째 열에 뜻이 있어야 해요. (첫 줄은 "단어 / 뜻" 같은 제목이어도 돼요)');
+  showSheetImport(file.name, sheets);
+}
+
+// 회차 열 값(3, "3회차", "Day 3", "동사")을 회차로: 숫자면 n번째 회차, 아니면 같은 이름의 회차, 없으면 새로 만듦
+function roundSession(key, created) {
+  const k = String(key).trim();
+  const m = k.match(/^(?:day\s*)?(\d+)\s*(?:회차|일차|일|과|day)?$/i);
+  if (m) {
+    const n = +m[1];
+    if (store.sessions[n - 1]) return store.sessions[n - 1];
+    const title = `Day ${n}`;
+    return store.sessions.find(s => s.title === title) || created(title);
+  }
+  return store.sessions.find(s => s.title === k) || created(k);
+}
+
+function showSheetImport(fileName, sheets) {
+  const hasRound = sheets.some(s => s.hasRound);
+  const multi = sheets.length > 1;
+  const st = { sheet: multi ? 'all' : '0', target: hasRound ? 'round' : 'new', skipDup: true };
+  const m = openModal('<div id="imp-body"></div>');
+  m.querySelector('.sheet').classList.add('wide');
+
+  const srcWords = () => (st.sheet === 'all' ? sheets.flatMap(s => s.words) : sheets[+st.sheet].words);
+  const render = () => {
+    const words = srcWords();
+    const skipped = st.sheet === 'all' ? sheets.reduce((a, s) => a + s.skipped, 0) : sheets[+st.sheet].skipped;
+    const ss = store.sessions;
+    const opt = (v, t, d) => `<button type="button" class="opt ${st.target === v ? 'on' : ''}" data-tg="${v}"><b>${t}</b><small>${d}</small></button>`;
+    m.querySelector('#imp-body').innerHTML = `
+      <h2 style="margin:0 0 4px;font-size:17px">엑셀에서 단어 추가</h2>
+      <p class="muted small" style="margin:0 0 10px">${esc(fileName)} · 단어 <b>${words.length}개</b>${skipped ? ` · 뜻이나 단어가 빈 줄 ${skipped}개는 건너뜀` : ''}</p>
+      ${multi ? `<label class="field">시트<select id="imp-sheet">
+          <option value="all" ${st.sheet === 'all' ? 'selected' : ''}>모든 시트 (${sheets.reduce((a, s) => a + s.words.length, 0)}개)</option>
+          ${sheets.map((s, i) => `<option value="${i}" ${st.sheet === String(i) ? 'selected' : ''}>${esc(s.name)} (${s.words.length}개)</option>`).join('')}
+        </select></label>` : ''}
+      <h3 style="margin:12px 0 6px;font-size:14px">어디에 넣을까요?</h3>
+      <div class="opts">
+        ${hasRound ? opt('round', '회차 열 기준으로', '파일의 "회차" 열대로 나눠 넣기') : ''}
+        ${multi ? opt('sheet', '시트마다 회차 하나씩', '시트 이름 = 회차 이름') : ''}
+        ${opt('new', '새 회차로', '새 회차를 만들어 넣기')}
+        ${ss.length ? opt('existing', '기존 회차에', '이미 있는 회차에 추가') : ''}
+      </div>
+      ${st.target === 'new' ? `<label class="field" style="margin-top:10px">새 회차 이름<input class="inp" id="imp-name" value="${esc(st.name ?? `Day ${ss.length + 1}`)}"></label>` : ''}
+      ${st.target === 'existing' ? `<label class="field" style="margin-top:10px">회차<select id="imp-exist">${ss.map(s => `<option value="${esc(s.id)}" ${st.exist === s.id ? 'selected' : ''}>${esc(s.title)} (${s.words.length})</option>`).join('')}</select></label>` : ''}
+      <label class="check toggle"><input type="checkbox" id="imp-dup" ${st.skipDup ? 'checked' : ''}><span class="grow"><b>이미 있는 단어는 건너뛰기</b><small class="muted"> 어느 회차에든 같은 러시아어가 있으면</small></span></label>
+      <h3 style="margin:12px 0 6px;font-size:14px">미리보기</h3>
+      <div class="imp-preview"><table class="tbl">
+        <tr><th>러시아어</th><th>뜻</th>${hasRound ? '<th>회차</th>' : ''}</tr>
+        ${words.slice(0, 6).map(w => `<tr><td class="ru">${esc(w.ru)}</td><td>${esc(w.ko)}</td>${hasRound ? `<td>${esc(w.round)}</td>` : ''}</tr>`).join('')}
+      </table>${words.length > 6 ? `<p class="muted small" style="margin:6px 0 0">… 외 ${words.length - 6}개</p>` : ''}</div>
+      <div class="actions two" style="margin-top:14px">
+        <button type="button" class="btn" id="imp-cancel">취소</button>
+        <button type="button" class="btn primary" id="imp-go">${words.length}개 추가</button>
+      </div>`;
+    const q = s => m.querySelector(s);
+    q('#imp-cancel').onclick = () => m.remove();
+    m.querySelectorAll('[data-tg]').forEach(b => (b.onclick = () => { st.target = b.dataset.tg; render(); }));
+    if (q('#imp-sheet')) q('#imp-sheet').onchange = e => { st.sheet = e.target.value; render(); };
+    if (q('#imp-name')) q('#imp-name').oninput = e => (st.name = e.target.value);
+    if (q('#imp-exist')) { st.exist = q('#imp-exist').value; q('#imp-exist').onchange = e => (st.exist = e.target.value); }
+    q('#imp-dup').onchange = e => (st.skipDup = e.target.checked);
+    q('#imp-go').onclick = () => {
+      if (st.target === 'new' && !(st.name ?? `Day ${ss.length + 1}`).trim()) return toast('회차 이름을 입력하세요.');
+      const r = runSheetImport(sheets, st);
+      m.remove();
+      openSession = r.firstSession;
+      renderWords();
+      toast(r.added ? `단어 ${r.added}개를 추가했어요.${r.dup ? ` (이미 있는 ${r.dup}개 건너뜀)` : ''}${r.created ? ` 새 회차 ${r.created}개` : ''}` : `새로 추가할 단어가 없어요. ${r.dup}개 모두 이미 있어요.`);
+    };
+  };
+  render();
+}
+
+function runSheetImport(sheets, st) {
+  const words = st.sheet === 'all' ? sheets.flatMap(s => s.words.map(w => ({ ...w, sheet: s.name }))) : sheets[+st.sheet].words.map(w => ({ ...w, sheet: sheets[+st.sheet].name }));
+  let created = 0;
+  const made = [];
+  const make = title => { const s = store.addSession({ title, date: today() }, false); made.push(s.id); return s; };
+  // 단어마다 넣을 회차 정하기
+  const groups = new Map();
+  const put = (s, w) => { if (!groups.has(s.id)) groups.set(s.id, []); groups.get(s.id).push(w); };
+  if (st.target === 'round') {
+    // 숫자 회차는 작은 번호부터 만들어야 순서가 맞음
+    const keys = [...new Set(words.map(w => w.round || '회차 없음'))]
+      .sort((a, b) => (parseInt(a.replace(/\D/g, '')) || 1e9) - (parseInt(b.replace(/\D/g, '')) || 1e9));
+    const map = new Map(keys.map(k => [k, roundSession(k, make)]));
+    words.forEach(w => put(map.get(w.round || '회차 없음'), w));
+  } else if (st.target === 'sheet') {
+    const map = new Map();
+    words.forEach(w => {
+      if (!map.has(w.sheet)) map.set(w.sheet, store.sessions.find(s => s.title === w.sheet) || make(w.sheet));
+      put(map.get(w.sheet), w);
+    });
+  } else if (st.target === 'existing') {
+    words.forEach(w => put(store.session(st.exist), w));
+  } else {
+    const s = make((st.name ?? `Day ${store.sessions.length + 1}`).trim());
+    words.forEach(w => put(s, w));
+  }
+  let added = 0, dup = 0;
+  const have = new Set(store.allWords().map(w => normRu(w.ru))); // 어느 회차에든 이미 있는 단어
+  for (const [sid, list] of groups) {
+    const toAdd = [];
+    for (const w of list) {
+      const k = normRu(w.ru);
+      if (st.skipDup && have.has(k)) { dup++; continue; }
+      have.add(k); toAdd.push(w);
+    }
+    if (toAdd.length) store.addWords(sid, toAdd);
+    added += toAdd.length;
+  }
+  // 새로 만들었는데 전부 중복이라 비어 버린 회차는 지움
+  store.data.sessions = store.sessions.filter(s => !(made.includes(s.id) && !s.words.length));
+  created = made.filter(id => store.session(id)).length;
+  store.saveData();
+  const first = [...groups.keys()].find(id => store.session(id));
+  return { added, dup, created, firstSession: first };
+}
+
 /* ---------------- 단어 관리 ---------------- */
 let openSession = null;
 
@@ -530,6 +660,11 @@ function renderWords() {
       </div>
       <input class="inp" id="ns-sub" placeholder="주제 (선택)" style="margin-top:8px">
       <button type="button" class="btn primary" id="ns-add" style="margin-top:8px;width:100%">회차 만들기</button>
+    </div>
+    <div class="panel">
+      <h2>엑셀·CSV 파일로 단어 추가</h2>
+      <p class="muted small" style="margin:0 0 10px">A열 러시아어, B열 뜻, C열 예문, D열 예문 뜻, E열 발음 순서예요. 첫 줄에 "단어 / 뜻" 같은 제목이 있어도 되고, <b>"회차" 열</b>이 있으면 회차별로 나눠 넣을 수 있어요.</p>
+      <label class="btn primary file-btn">📄 엑셀(.xlsx) 또는 CSV 파일 고르기<input type="file" id="w-sheet" accept=".xlsx,.csv,.tsv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" hidden></label>
     </div>
     ${store.sessions.map(s => sessionBlock(s)).join('') || '<p class="muted">회차가 없어요.</p>'}
     <div class="panel">
@@ -552,6 +687,7 @@ function renderWords() {
   $$('details.sess').forEach(d => d.addEventListener('toggle', () => { if (d.open) openSession = d.dataset.id; }));
   $$('[data-act]', el).forEach(b => b.addEventListener('click', onWordAction));
   $('#w-export').addEventListener('click', () => showExport(`russian-words-${today()}.json`, store.data));
+  $('#w-sheet').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) importSpreadsheet(f); });
   $('#w-import').addEventListener('click', () => showImport(t => importText(t, renderWords)));
 }
 

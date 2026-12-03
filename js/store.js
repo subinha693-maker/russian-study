@@ -97,10 +97,10 @@ export const store = {
   deleteSet(id) { this.sets = this.sets.filter(x => x.id !== id); this.saveSets(); },
 
   // ---- 단어 편집 ----
-  addSession({ title, subtitle = '', date = '' }) {
+  addSession({ title, subtitle = '', date = '' }, save = true) {
     const s = { id: uid('s'), title, subtitle, date, words: [] };
     this.data.sessions.push(s);
-    this.saveData();
+    if (save) this.saveData();
     return s;
   },
   updateSession(id, patch) { Object.assign(this.session(id), patch); this.saveData(); },
@@ -112,14 +112,16 @@ export const store = {
     this.settings.selected = this.settings.selected.filter(x => x !== id);
     this.saveData(); this.saveProgress(); this.saveSettings();
   },
-  addWord(sessionId, w) {
+  addWord(sessionId, w, save = true) {
     const s = this.session(sessionId);
     const word = { id: uid('w'), ru: w.ru.trim(), ko: w.ko.trim() };
-    for (const k of ['ex', 'exKo', 'pron']) if (w[k] && w[k].trim()) word[k] = w[k].trim();
+    for (const k of ['ex', 'exKo', 'pron']) if (w[k] && String(w[k]).trim()) word[k] = String(w[k]).trim();
     s.words.push(word);
-    this.saveData();
+    if (save) this.saveData();
     return word;
   },
+  // 여러 개 한 번에 (저장은 한 번만)
+  addWords(sessionId, list) { const out = list.map(w => this.addWord(sessionId, w, false)); this.saveData(); return out; },
   deleteWord(sessionId, wordId) {
     const s = this.session(sessionId);
     s.words = s.words.filter(w => w.id !== wordId);

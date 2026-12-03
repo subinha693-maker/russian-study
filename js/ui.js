@@ -1,6 +1,8 @@
 // 페이지 안 대화상자 (confirm/alert 대신: 일부 환경에서 브라우저 팝업이 막혀 있음)
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+export function openModal(html) { return open(html); }
+
 function open(html) {
   const wrap = document.createElement('div');
   wrap.className = 'modal';
