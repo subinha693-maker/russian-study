@@ -1,8 +1,8 @@
 // 오프라인 캐시. 파일을 고치면 VERSION을 올려 주세요.
-const VERSION = 'rd-v4';
+const VERSION = 'rd-v5';
 const ASSETS = [
   './', 'index.html', 'css/style.css', 'manifest.webmanifest',
-  'js/app.js', 'js/store.js', 'js/pad.js', 'js/leitner.js', 'js/grader.js', 'js/ui.js', 'js/streak.js',
+  'js/app.js', 'js/store.js', 'js/pad.js', 'js/leitner.js', 'js/grader.js', 'js/ui.js', 'js/streak.js', 'js/quiz.js',
   'data/words.json', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-512-maskable.png',
 ];
 

@@ -1,12 +1,14 @@
 // 저장소: 단어 데이터 / 학습 기록 / 설정을 localStorage에 보관
 import { dateKey } from './streak.js';
+import { DEFAULT_QUIZ } from './quiz.js';
 
 const K = {
   days: 'rd.days',       // 출석한 날짜 ['YYYY-MM-DD', ...]
-  data: 'rd.data',       // { version, sessions: [{id,title,subtitle,date,words:[{id,ru,ko,ex,exKo,pron}]}] }
+  data: 'rd.data',       // { version, sessions: [{id,title,subtitle,date,words:[{id,round,ru,ko,ex,exKo,pron}]}] }  round = 회차 번호(1부터)
   progress: 'rd.progress', // { [wordId]: { box, due, correct, wrong, last } }
   log: 'rd.log',         // [{ t, w, ok, m }]  (최근 5000건)
   settings: 'rd.settings',
+  sets: 'rd.sets',       // 내 단어 세트 [{ id, name, wordIds, created }]
 };
 const LOG_MAX = 5000;
 
@@ -20,6 +22,7 @@ export const DEFAULT_SETTINGS = {
   practiceSize: 1,
   grader: 'manual',      // 'manual' | 'vision' (준비 중)
   vision: { endpoint: '', model: '' },
+  quiz: { ...DEFAULT_QUIZ }, // 마지막 퀴즈 출제 설정
 };
 
 function read(key, fallback) {
@@ -39,6 +42,7 @@ export const store = {
   log: [],
   settings: { ...DEFAULT_SETTINGS },
   days: [],
+  sets: [],
 
   async init() {
     this.data = read(K.data, null);
@@ -49,6 +53,12 @@ export const store = {
     this.progress = read(K.progress, {});
     this.log = read(K.log, []);
     this.settings = { ...DEFAULT_SETTINGS, ...read(K.settings, {}) };
+    // 예전 '한 번에 풀 단어 수' 설정을 퀴즈 문제 수 기본값으로 이어받기
+    const saved = read(K.settings, {});
+    if (!saved.quiz) this.settings.quiz = { ...DEFAULT_QUIZ, count: saved.sessionSize === 0 ? 'all' : (saved.sessionSize || DEFAULT_QUIZ.count) };
+    this.settings.quiz = { ...DEFAULT_QUIZ, ...this.settings.quiz };
+    this.sets = read(K.sets, []);
+    syncRounds(this.data);
     this.days = read(K.days, null);
     if (!Array.isArray(this.days)) { // 처음이면 기존 풀이 기록에서 출석일 복원
       this.days = [...new Set(this.log.map(l => dateKey(new Date(l.t))))].sort();
@@ -56,7 +66,8 @@ export const store = {
     }
   },
 
-  saveData() { write(K.data, this.data); },
+  saveData() { syncRounds(this.data); write(K.data, this.data); },
+  saveSets() { write(K.sets, this.sets); },
   saveProgress() { write(K.progress, this.progress); write(K.log, this.log); },
   saveSettings() { write(K.settings, this.settings); },
   setSetting(k, v) { this.settings[k] = v; this.saveSettings(); },
@@ -65,7 +76,7 @@ export const store = {
   get sessions() { return this.data.sessions; },
   session(id) { return this.data.sessions.find(s => s.id === id); },
   allWords() {
-    return this.data.sessions.flatMap(s => s.words.map(w => ({ ...w, sessionId: s.id })));
+    return this.data.sessions.flatMap((s, i) => s.words.map(w => ({ ...w, round: i + 1, sessionId: s.id })));
   },
   word(id) {
     for (const s of this.data.sessions) {
@@ -75,6 +86,15 @@ export const store = {
     return null;
   },
   prog(id) { return this.progress[id] || { box: 0, due: 0, correct: 0, wrong: 0, last: 0 }; },
+
+  // ---- 내 단어 세트 ----
+  addSet(name, wordIds) {
+    const set = { id: uid('set'), name, wordIds: [...new Set(wordIds)], created: Date.now() };
+    this.sets.push(set); this.saveSets();
+    return set;
+  },
+  renameSet(id, name) { const s = this.sets.find(x => x.id === id); if (s) { s.name = name; this.saveSets(); } },
+  deleteSet(id) { this.sets = this.sets.filter(x => x.id !== id); this.saveSets(); },
 
   // ---- 단어 편집 ----
   addSession({ title, subtitle = '', date = '' }) {
@@ -130,7 +150,7 @@ export const store = {
 
   // ---- 백업 ----
   exportAll() {
-    return { app: 'russian-dictation', exported: new Date().toISOString(), data: this.data, progress: this.progress, log: this.log, settings: this.settings, days: this.days };
+    return { app: 'russian-dictation', exported: new Date().toISOString(), data: this.data, progress: this.progress, log: this.log, settings: this.settings, days: this.days, sets: this.sets };
   },
   importAny(obj) {
     if (obj && obj.app === 'russian-dictation' && obj.data) {
@@ -140,6 +160,8 @@ export const store = {
       if (obj.settings) this.settings = { ...DEFAULT_SETTINGS, ...obj.settings };
       this.days = Array.isArray(obj.days) ? obj.days : [...new Set(this.log.map(l => dateKey(new Date(l.t))))].sort();
       write(K.days, this.days);
+      if (Array.isArray(obj.sets)) { this.sets = obj.sets; this.saveSets(); }
+      this.settings.quiz = { ...DEFAULT_QUIZ, ...this.settings.quiz };
       this.saveData(); this.saveProgress(); this.saveSettings();
       return 'full';
     }
@@ -155,6 +177,11 @@ async function loadSeed() {
   } catch {
     return { version: 1, sessions: [] };
   }
+}
+
+// 단어마다 회차 번호(round) 필드를 채워 둠: 회차 목록의 순서 = 회차 번호
+function syncRounds(d) {
+  d.sessions.forEach((s, i) => s.words.forEach(w => { w.round = i + 1; }));
 }
 
 function normalizeData(d) {

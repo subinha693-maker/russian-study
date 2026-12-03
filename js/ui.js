@@ -79,3 +79,26 @@ export function showImport(onText) {
     r.readAsText(f);
   };
 }
+
+// 한 줄 입력 (이름 짓기 등). 취소하면 null
+export function askText(title, value = '', { ok = '저장', placeholder = '' } = {}) {
+  return new Promise(resolve => {
+    const m = open(`
+      <p class="msg" style="margin-bottom:10px">${esc(title)}</p>
+      <input class="inp" id="ask-text" value="${esc(value)}" placeholder="${esc(placeholder)}" maxlength="40">
+      <div class="actions two" style="margin-top:14px">
+        <button type="button" class="btn" data-r="0">취소</button>
+        <button type="button" class="btn primary" data-r="1">${esc(ok)}</button>
+      </div>`);
+    const inp = m.querySelector('#ask-text');
+    const done = v => { m.remove(); resolve(v); };
+    const submit = () => { const v = inp.value.trim(); if (v) done(v); else inp.focus(); };
+    m.addEventListener('click', e => {
+      const b = e.target.closest('[data-r]');
+      if (b) b.dataset.r === '1' ? submit() : done(null);
+      else if (e.target === m) done(null);
+    });
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+    inp.focus(); inp.select();
+  });
+}

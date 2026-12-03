@@ -1,8 +1,9 @@
 import { store } from './store.js';
 import { Pad } from './pad.js';
-import { buildQueue, countDue, nextProgress, INTERVAL_LABEL, BOXES } from './leitner.js';
+import { buildQueue, nextProgress, INTERVAL_LABEL, BOXES } from './leitner.js';
+import { scopeWords, buildQuiz, orderWords, questionCount, shuffle, MASTERED_BOX } from './quiz.js';
 import { graders, getGrader } from './grader.js';
-import { ask, notice, showExport, showImport } from './ui.js';
+import { ask, askText, notice, showExport, showImport } from './ui.js';
 import { streakInfo, dateKey, addDays, parseKey } from './streak.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -13,7 +14,7 @@ const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOff
 
 let pad, freePad;
 let view = 'study';
-let sess = null;      // 진행 중인 학습 { queue, i, results, retried:Set, label }
+let sess = null;      // 진행 중인 퀴즈 { queue, i, results, label, replay, revealed }
 let peekTimer = null;
 
 function toast(msg) {
@@ -50,69 +51,313 @@ function go(v) {
 }
 $$('.tabbar button').forEach(b => b.addEventListener('click', () => go(b.dataset.view)));
 
-/* ---------------- 학습: 시작 화면 ---------------- */
-function selectedWords() {
-  const sel = store.settings.selected;
-  const all = store.allWords();
-  return sel.length ? all.filter(w => sel.includes(w.sessionId)) : all;
+/* ---------------- 학습: 퀴즈 출제 설정 ---------------- */
+const SCOPES = [
+  { v: 'all', t: '전체', d: '모든 회차의 단어' },
+  { v: 'range', t: '회차 범위', d: '시작 회차 ~ 끝 회차' },
+  { v: 'pick', t: '회차 골라서', d: '원하는 회차만 여러 개' },
+  { v: 'words', t: '단어 직접 고르기', d: '단어를 하나씩 체크' },
+];
+const ORDERS = [
+  { v: 'seq', t: '순서대로', d: '회차 순서, 등록 순서' },
+  { v: 'random', t: '랜덤', d: '범위 전체를 섞어서' },
+  { v: 'roundRandom', t: '회차별 랜덤', d: '회차 순서 유지, 안에서만 섞기' },
+  { v: 'srs', t: '간격 반복', d: '복습할 단어·틀린 단어 우선' },
+];
+const COUNTS = ['all', 10, 20, 30, 'custom'];
+let wordSearch = '';
+
+const Q = () => store.settings.quiz;
+function setQ(patch) { store.settings.quiz = { ...Q(), ...patch }; store.saveSettings(); }
+const progFn = id => store.prog(id);
+const quizPool = () => scopeWords(store.sessions, Q(), progFn);
+const chosenWordSessions = () => store.sessions.filter(s => Q().wordSessions.includes(s.id));
+// '단어 직접 고르기'에서 실제로 고른 단어 id (펼친 회차 안의 것만)
+function pickedIds() {
+  const sel = new Set(Q().wordIds);
+  return chosenWordSessions().flatMap(s => s.words.filter(w => sel.has(w.id)).map(w => w.id));
+}
+
+function optBtn(key, o, cur) {
+  const on = cur === o.v;
+  return `<button type="button" class="opt ${on ? 'on' : ''}" data-${key}="${o.v}" role="radio" aria-checked="${on}"><b>${o.t}</b><small>${o.d}</small></button>`;
+}
+
+function wordBadge(id) {
+  const p = store.prog(id);
+  if (p.box >= MASTERED_BOX) return '<span class="badge good">외움</span>';
+  if (p.wrong > 0) return `<span class="badge bad">틀림 ${p.wrong}</span>`;
+  return '';
+}
+
+function scopeDetail(q) {
+  const ss = store.sessions;
+  if (q.scope === 'range') {
+    const opts = sel => ss.map(s => `<option value="${esc(s.id)}" ${s.id === sel ? 'selected' : ''}>${esc(s.title)} (${s.words.length})</option>`).join('');
+    const from = ss.some(s => s.id === q.rangeFrom) ? q.rangeFrom : ss[0]?.id;
+    const to = ss.some(s => s.id === q.rangeTo) ? q.rangeTo : ss.at(-1)?.id;
+    return `<div class="range-row">
+      <label class="field">시작 회차<select id="q-from">${opts(from)}</select></label>
+      <span class="tilde">~</span>
+      <label class="field">끝 회차<select id="q-to">${opts(to)}</select></label>
+    </div>`;
+  }
+  if (q.scope === 'pick') {
+    return `<div class="checks">${ss.map(s => `
+      <label class="check"><input type="checkbox" data-pick="${esc(s.id)}" ${q.picked.includes(s.id) ? 'checked' : ''}>
+        <span class="grow">${esc(s.title)}${s.subtitle ? ` <small class="muted">${esc(s.subtitle)}</small>` : ''}</span><small class="muted">${s.words.length}개</small></label>`).join('')}</div>`;
+  }
+  if (q.scope === 'words') {
+    const sel = new Set(q.wordIds);
+    const groups = chosenWordSessions();
+    return `
+      <p class="muted small" style="margin:12px 0 6px">회차를 고르면 단어 목록이 펼쳐져요 (여러 개 가능)</p>
+      <div class="chips" id="ws-sessions">${ss.map(s => `<button type="button" class="chip big ${q.wordSessions.includes(s.id) ? 'on' : ''}" data-ws="${esc(s.id)}">${esc(s.title)}<small>${s.words.length}</small></button>`).join('')}</div>
+      ${groups.length ? `
+        <div class="quick">
+          <button type="button" class="btn" id="sel-wrong">틀린 적 있는 단어만 선택</button>
+          <button type="button" class="btn" id="sel-nomaster">외운 단어 제외</button>
+        </div>
+        <input class="inp" id="w-search" type="search" placeholder="러시아어·뜻으로 찾기" value="${esc(wordSearch)}" autocomplete="off">
+        <div class="sel-count"><b id="sel-n"></b><span class="muted small">외운 단어 = 4번 박스 이상</span></div>
+        <div class="wlist" id="wl">${groups.map(s => `
+          <div class="wgroup" data-g="${esc(s.id)}">
+            <div class="wgroup-head">
+              <b class="grow">${esc(s.title)} <small class="muted" data-gcount></small></b>
+              <button type="button" class="btn sm" data-gall="${esc(s.id)}">전체 선택</button>
+              <button type="button" class="btn sm" data-gnone="${esc(s.id)}">전체 해제</button>
+            </div>
+            ${s.words.map(w => `
+              <label class="check wrow" data-text="${esc((stripStress(w.ru) + ' ' + w.ko).toLowerCase())}">
+                <input type="checkbox" data-wid="${esc(w.id)}" ${sel.has(w.id) ? 'checked' : ''}>
+                <span class="wtxt"><b class="ru">${esc(w.ru)}</b><small>${esc(w.ko)}</small></span>${wordBadge(w.id)}
+              </label>`).join('')}
+          </div>`).join('')}
+        </div>` : ''}
+      <div class="sets">
+        <h3>내 단어 세트</h3>
+        <button type="button" class="btn" id="set-save" style="width:100%">지금 고른 단어를 세트로 저장</button>
+        ${store.sets.length ? `<ul class="list">${store.sets.map(set => `
+          <li><div class="w"><b>${esc(set.name)}</b><div>${set.wordIds.length}개</div></div>
+            <button type="button" class="btn sm" data-set-load="${esc(set.id)}">불러오기</button>
+            <button type="button" class="iconbtn" data-set-rename="${esc(set.id)}" aria-label="이름 변경">✎</button>
+            <button type="button" class="iconbtn" data-set-del="${esc(set.id)}" aria-label="삭제">🗑</button></li>`).join('')}</ul>`
+          : '<p class="muted small" style="margin:8px 0 0">저장한 세트가 없어요. 단어를 고른 뒤 이름을 붙여 저장해 두면 다음에 바로 불러올 수 있어요.</p>'}
+      </div>`;
+  }
+  return '';
 }
 
 function renderSetup() {
   $('#study-card').hidden = true; $('#study-summary').hidden = true;
   const el = $('#study-setup'); el.hidden = false;
-  const sel = store.settings.selected;
-  const words = selectedWords();
-  const due = countDue(words, id => store.prog(id));
-  const s = store.settings;
+  const mainScroll = $('main').scrollTop, wl = $('#wl'), listScroll = wl ? wl.scrollTop : 0;
+  const q = Q(), s = store.settings;
   const modeText = s.mode === 'meaning' ? '한국어 뜻을 보고 러시아어로 씁니다.' : `러시아어를 ${s.showSeconds}초 보여준 뒤 가리면, 기억해서 씁니다.`;
 
   el.innerHTML = `
     ${streakBanner()}
     <div class="panel">
-      <h2>회차 선택</h2>
-      <div class="chips" id="chips">
-        <button type="button" class="chip ${sel.length ? '' : 'on'}" data-id="">전체<small>${store.allWords().length}</small></button>
-        ${store.sessions.map(x => `<button type="button" class="chip ${sel.includes(x.id) ? 'on' : ''}" data-id="${esc(x.id)}">${esc(x.title)}<small>${x.words.length}</small></button>`).join('')}
-      </div>
-    </div>
-    <div class="panel">
-      <h2>${s.mode === 'meaning' ? '뜻 모드' : '글자 모드'}</h2>
-      <p class="muted small" style="margin:0 0 10px">${modeText}</p>
+      <h2>${s.mode === 'meaning' ? '뜻 모드' : '글자 모드'} <small class="muted">· 맨 위 스위치로 바꿔요</small></h2>
+      <p class="muted small" style="margin:0">${modeText}</p>
       ${s.mode === 'letters' ? `
-        <label class="field">보여주는 시간: <b id="sec-v">${s.showSeconds}초</b>
+        <label class="field" style="margin-top:10px">보여주는 시간: <b id="sec-v">${s.showSeconds}초</b>
           <input type="range" id="sec" min="1" max="5" step="0.5" value="${s.showSeconds}">
         </label>` : ''}
-      <div class="big-stats" style="margin:12px 0">
-        <div><b>${due}</b><span>복습할 단어</span></div>
-        <div><b>${words.length}</b><span>선택한 단어</span></div>
-        <div><b>${s.sessionSize || '전체'}</b><span>한 번에</span></div>
-      </div>
-      <div class="stack">
-        <button type="button" class="btn primary big" id="start-due" ${due ? '' : 'disabled'}>복습 시작${due ? ` (${Math.min(due, s.sessionSize || due)}개)` : ''}</button>
-        <button type="button" class="btn big" id="start-all" ${words.length ? '' : 'disabled'}>전체에서 섞어 연습</button>
-      </div>
-      ${!due && words.length ? '<p class="muted small" style="margin:10px 0 0">지금 복습할 단어가 없어요. 틀린 단어는 다음에 더 자주 나옵니다.</p>' : ''}
-      ${!words.length ? '<p class="muted small">단어 탭에서 단어를 추가하세요.</p>' : ''}
-    </div>`;
+    </div>
+    <div class="panel">
+      <h2>출제 범위</h2>
+      <div class="opts" role="radiogroup" aria-label="출제 범위">${SCOPES.map(o => optBtn('scope', o, q.scope)).join('')}</div>
+      <div id="scope-detail">${scopeDetail(q)}</div>
+      <label class="check toggle">
+        <input type="checkbox" id="q-wrong" ${q.wrongOnly ? 'checked' : ''}>
+        <span class="grow"><b>오답만</b><small class="muted"> 위 범위에서 틀린 적 있는 단어만 출제</small></span>
+      </label>
+    </div>
+    <div class="panel">
+      <h2>출제 순서</h2>
+      <div class="opts" role="radiogroup" aria-label="출제 순서">${ORDERS.map(o => optBtn('order', o, q.order)).join('')}</div>
+    </div>
+    <div class="panel">
+      <h2>문제 수</h2>
+      <div class="chips">${COUNTS.map(c => `<button type="button" class="chip big ${q.count === c ? 'on' : ''}" data-count="${c}">${c === 'all' ? '전체' : c === 'custom' ? '직접 입력' : c + '개'}</button>`).join('')}</div>
+      ${q.count === 'custom' ? `<label class="field" style="margin-top:10px">문제 수<input class="inp" id="q-custom" type="number" inputmode="numeric" min="1" max="999" value="${esc(q.customCount)}"></label>` : ''}
+      <p class="muted small" style="margin:8px 0 0">범위 안 단어보다 많으면 있는 만큼만 나와요.</p>
+    </div>
+    <div class="start-bar" id="start-bar"></div>`;
 
-  $$('#chips .chip').forEach(c => c.addEventListener('click', () => {
-    const id = c.dataset.id;
-    let next = [...store.settings.selected];
-    if (!id) next = [];
-    else next = next.includes(id) ? next.filter(x => x !== id) : [...next, id];
-    store.setSetting('selected', next);
-    renderSetup();
-  }));
+  bindSetup();
+  updateWordCounts();
+  updateStartBar();
+  if (wordSearch) filterWords();
+  $('main').scrollTop = mainScroll;
+  const nwl = $('#wl'); if (nwl) nwl.scrollTop = listScroll;
+}
+
+function bindSetup() {
+  const el = $('#study-setup');
   const sec = $('#sec');
   if (sec) sec.addEventListener('input', () => { store.setSetting('showSeconds', +sec.value); $('#sec-v').textContent = sec.value + '초'; });
-  $('#start-due').addEventListener('click', () => startSession(buildQueue(words, id => store.prog(id), { size: s.sessionSize, onlyDue: true }), '복습'));
-  $('#start-all').addEventListener('click', () => startSession(buildQueue(words, id => store.prog(id), { size: s.sessionSize, onlyDue: false }), '연습'));
+
+  $$('[data-scope]', el).forEach(b => b.addEventListener('click', () => {
+    const v = b.dataset.scope;
+    if (v === Q().scope) return;
+    // '단어 직접 고르기'의 기본 순서는 랜덤
+    setQ({ scope: v, ...(v === 'words' ? { order: 'random' } : {}) });
+    renderSetup();
+  }));
+  $$('[data-order]', el).forEach(b => b.addEventListener('click', () => { setQ({ order: b.dataset.order }); renderSetup(); }));
+  $$('[data-count]', el).forEach(b => b.addEventListener('click', () => {
+    const c = b.dataset.count;
+    setQ({ count: c === 'all' || c === 'custom' ? c : +c });
+    renderSetup();
+    if (c === 'custom') $('#q-custom').focus();
+  }));
+  const cc = $('#q-custom');
+  if (cc) cc.addEventListener('input', () => { setQ({ customCount: Math.max(1, Math.floor(+cc.value || 1)) }); updateStartBar(); });
+  $('#q-wrong').addEventListener('change', e => { setQ({ wrongOnly: e.target.checked }); updateStartBar(); });
+
+  // 회차 범위
+  const from = $('#q-from'), to = $('#q-to');
+  if (from) {
+    const save = () => { setQ({ rangeFrom: from.value, rangeTo: to.value }); updateStartBar(); };
+    from.addEventListener('change', save); to.addEventListener('change', save);
+    if (Q().rangeFrom !== from.value || Q().rangeTo !== to.value) setQ({ rangeFrom: from.value, rangeTo: to.value });
+  }
+  // 회차 골라서
+  $$('[data-pick]', el).forEach(c => c.addEventListener('change', () => {
+    setQ({ picked: $$('[data-pick]', el).filter(x => x.checked).map(x => x.dataset.pick) });
+    updateStartBar();
+  }));
+
+  // 단어 직접 고르기
+  $$('[data-ws]', el).forEach(b => b.addEventListener('click', () => {
+    const id = b.dataset.ws, cur = Q().wordSessions;
+    setQ({ wordSessions: cur.includes(id) ? cur.filter(x => x !== id) : [...cur, id] });
+    renderSetup();
+  }));
+  $$('[data-wid]', el).forEach(c => c.addEventListener('change', () => setWordChecked([c.dataset.wid], c.checked)));
+  $$('[data-gall],[data-gnone]', el).forEach(b => b.addEventListener('click', () => {
+    const g = b.closest('.wgroup');
+    const boxes = $$('.wrow:not([hidden]) [data-wid]', g); // 검색 중이면 보이는 단어만
+    setWordChecked(boxes.map(x => x.dataset.wid), !!b.dataset.gall);
+  }));
+  const sw = $('#sel-wrong');
+  if (sw) sw.addEventListener('click', () => {
+    const inScope = chosenWordSessions().flatMap(s => s.words);
+    const wrong = inScope.filter(w => store.prog(w.id).wrong > 0).map(w => w.id);
+    setWordChecked(inScope.map(w => w.id), false);
+    setWordChecked(wrong, true);
+    toast(wrong.length ? `틀린 적 있는 단어 ${wrong.length}개를 골랐어요.` : '이 회차들에는 틀린 적 있는 단어가 없어요.');
+  });
+  const nm = $('#sel-nomaster');
+  if (nm) nm.addEventListener('click', () => {
+    const mastered = pickedIds().filter(id => store.prog(id).box >= MASTERED_BOX);
+    setWordChecked(mastered, false);
+    toast(mastered.length ? `외운 단어 ${mastered.length}개를 뺐어요.` : '고른 단어 중 외운 단어가 없어요.');
+  });
+  const search = $('#w-search');
+  if (search) search.addEventListener('input', () => { wordSearch = search.value; filterWords(); });
+
+  // 내 단어 세트
+  const ss = $('#set-save');
+  if (ss) ss.addEventListener('click', async () => {
+    const ids = pickedIds();
+    if (!ids.length) return toast('먼저 단어를 골라 주세요.');
+    const name = await askText(`단어 ${ids.length}개를 세트로 저장해요. 이름을 정해 주세요.`, '', { placeholder: '예: 헷갈리는 동사' });
+    if (!name) return;
+    store.addSet(name, ids);
+    toast(`'${name}' 세트를 저장했어요.`);
+    renderSetup();
+  });
+  $$('[data-set-load]', el).forEach(b => b.addEventListener('click', () => {
+    const set = store.sets.find(x => x.id === b.dataset.setLoad);
+    const all = store.allWords();
+    const exist = all.filter(w => set.wordIds.includes(w.id));
+    setQ({ wordIds: exist.map(w => w.id), wordSessions: [...new Set(exist.map(w => w.sessionId))] });
+    wordSearch = '';
+    renderSetup();
+    const missing = set.wordIds.length - exist.length;
+    toast(`'${set.name}' ${exist.length}개를 불러왔어요.${missing ? ` (삭제된 단어 ${missing}개 제외)` : ''}`);
+  }));
+  $$('[data-set-rename]', el).forEach(b => b.addEventListener('click', async () => {
+    const set = store.sets.find(x => x.id === b.dataset.setRename);
+    const name = await askText('세트 이름 바꾸기', set.name);
+    if (name) { store.renameSet(set.id, name); renderSetup(); }
+  }));
+  $$('[data-set-del]', el).forEach(b => b.addEventListener('click', async () => {
+    const set = store.sets.find(x => x.id === b.dataset.setDel);
+    if (await ask(`'${set.name}' 세트를 삭제할까요? (단어 자체는 지워지지 않아요)`, { ok: '삭제', danger: true })) { store.deleteSet(set.id); renderSetup(); }
+  }));
+}
+
+function setWordChecked(ids, on) {
+  const sel = new Set(Q().wordIds);
+  ids.forEach(id => (on ? sel.add(id) : sel.delete(id)));
+  setQ({ wordIds: [...sel] });
+  ids.forEach(id => { const c = $(`[data-wid="${CSS.escape(id)}"]`); if (c) c.checked = on; });
+  updateWordCounts();
+  updateStartBar();
+}
+
+function updateWordCounts() {
+  const n = $('#sel-n');
+  if (!n) return;
+  n.textContent = `${pickedIds().length}개 선택됨`;
+  $$('.wgroup').forEach(g => {
+    const all = $$('[data-wid]', g);
+    $('[data-gcount]', g).textContent = `${all.filter(c => c.checked).length}/${all.length}`;
+  });
+}
+
+function filterWords() {
+  const qy = stripStress(wordSearch.trim()).toLowerCase();
+  $$('.wgroup').forEach(g => {
+    let shown = 0;
+    $$('.wrow', g).forEach(r => { r.hidden = !!qy && !r.dataset.text.includes(qy); if (!r.hidden) shown++; });
+    g.hidden = shown === 0;
+  });
+}
+
+function emptyReason() {
+  const q = Q();
+  if (!store.allWords().length) return '단어가 없어요. 단어 탭에서 먼저 추가하세요.';
+  if (q.scope === 'pick' && !q.picked.length) return '출제할 회차를 하나 이상 체크하세요.';
+  if (q.scope === 'words' && !q.wordSessions.length) return '회차를 먼저 고르면 단어 목록이 나와요.';
+  if (q.scope === 'words' && !pickedIds().length) return '출제할 단어를 하나 이상 체크하세요.';
+  if (q.wrongOnly && scopeWords(store.sessions, { ...q, wrongOnly: false }, progFn).length)
+    return '이 범위에는 틀린 적 있는 단어가 없어요. "오답만"을 끄면 출제할 수 있어요.';
+  return '선택한 범위에 단어가 없어요.';
+}
+
+function updateStartBar() {
+  const bar = $('#start-bar');
+  if (!bar) return;
+  const q = Q();
+  const pool = quizPool();
+  const n = Math.min(pool.length, questionCount(q));
+  bar.innerHTML = pool.length
+    ? `<div class="start-info"><b>${n}문제</b> <span class="muted small">· 범위 안 단어 ${pool.length}개 · ${ORDERS.find(o => o.v === q.order).t}</span></div>
+       <button type="button" class="btn primary big" id="q-start">퀴즈 시작</button>`
+    : `<div class="start-info warn">${esc(emptyReason())}</div>
+       <button type="button" class="btn primary big" disabled>퀴즈 시작</button>`;
+  const b = $('#q-start');
+  if (b) b.addEventListener('click', startQuiz);
+}
+
+function startQuiz() {
+  const build = () => buildQuiz(store.sessions, Q(), progFn);
+  startSession(build(), '퀴즈', build);
 }
 
 /* ---------------- 학습: 문제 진행 ---------------- */
-function startSession(queue, label) {
+// queue: 출제 목록, replay: '같은 설정으로 다시'에 쓸 새 목록 만들기 함수
+function startSession(queue, label, replay) {
   if (!queue.length) return toast('출제할 단어가 없어요.');
-  sess = { queue: queue.map(w => ({ w, retry: false })), i: 0, results: [], retried: new Set(), label, revealed: false };
+  const seen = new Set(); // 한 번 도는 동안 같은 단어 중복 없음
+  queue = queue.filter(w => !seen.has(w.id) && seen.add(w.id));
+  const base = queue.slice();
+  sess = { queue: queue.map(w => ({ w })), i: 0, results: [], label, revealed: false, replay: replay || (() => shuffle(base)) };
   if (view !== 'study') go('study');
   $('#study-setup').hidden = true; $('#study-summary').hidden = true; $('#study-card').hidden = false;
   pad.resize();
@@ -123,7 +368,7 @@ function cur() { return sess.queue[sess.i]; }
 
 function showQuestion() {
   clearTimeout(peekTimer);
-  const { w, retry } = cur();
+  const { w } = cur();
   const s = store.settings, p = store.prog(w.id);
   sess.revealed = false;
   $('#study-card').classList.remove('revealed');
@@ -134,9 +379,9 @@ function showQuestion() {
 
   const total = sess.queue.length;
   $('#q-progress').style.width = pct(sess.i, total) + '%';
-  $('#q-count').textContent = `${sess.i + 1} / ${total}`;
   const sname = store.session(w.sessionId)?.title || '';
-  $('#q-info').textContent = `${sname} · ${p.box ? '박스 ' + p.box : '새 단어'}${retry ? ' · 다시 한 번' : ''}`;
+  $('#q-count').textContent = `${sname} · ${sess.i + 1}/${total}`;
+  $('#q-info').textContent = p.box ? `박스 ${p.box}` : '새 단어';
 
   const pr = $('#prompt');
   pr.classList.remove('answer');
@@ -217,19 +462,10 @@ async function reveal() {
 
 function grade(ok) {
   if (!sess || !sess.revealed) return;
-  const item = cur();
-  const { w } = item;
-  if (!item.retry) {
-    store.record(w.id, ok, store.settings.mode, nextProgress(store.prog(w.id), ok));
-    checkIn();
-    sess.results.push({ w, ok });
-  }
-  // 틀린 단어는 이번 학습 안에서도 몇 문제 뒤에 한 번 더
-  if (!ok && !sess.retried.has(w.id)) {
-    sess.retried.add(w.id);
-    const pos = Math.min(sess.queue.length, sess.i + 4);
-    sess.queue.splice(pos, 0, { w, retry: true });
-  }
+  const { w } = cur();
+  store.record(w.id, ok, store.settings.mode, nextProgress(store.prog(w.id), ok));
+  checkIn();
+  sess.results.push({ w, ok });
   sess.i++;
   if (sess.i >= sess.queue.length) return finish();
   showQuestion();
@@ -239,25 +475,31 @@ function finish() {
   clearTimeout(peekTimer);
   const r = sess.results;
   const right = r.filter(x => x.ok).length;
-  const wrong = r.filter(x => !x.ok);
-  const label = sess.label;
+  const wrong = r.filter(x => !x.ok).map(x => x.w);
+  const { label, replay } = sess;
+  const total = sess.queue.length;
   sess = null;
   $('#study-card').hidden = true;
   const el = $('#study-summary'); el.hidden = false;
   el.innerHTML = `
     <div class="panel">
-      <h2>${esc(label)} 완료</h2>
+      <h2>${esc(label)} 결과</h2>
       <div class="summary-score">${pct(right, r.length)}%</div>
-      <p class="muted" style="text-align:center;margin:0 0 12px">${r.length}개 중 ${right}개 맞음</p>
-      ${wrong.length ? `<h3>틀린 단어</h3><ul class="list">${wrong.map(x => `<li><div class="w"><b>${esc(x.w.ru)}</b><div>${esc(x.w.ko)}</div></div></li>`).join('')}</ul>` : '<p style="text-align:center">모두 맞았어요! 🎉</p>'}
+      <p class="muted" style="text-align:center;margin:0 0 12px">${r.length}문제 중 ${right}개 맞음${r.length < total ? ` · ${total - r.length}문제는 풀지 않음` : ''}</p>
+      ${wrong.length ? `<h3>틀린 단어 ${wrong.length}개</h3><ul class="list">${wrong.map(w => `<li><div class="w"><b>${esc(w.ru)}</b><div>${esc(w.ko)}</div></div><span class="badge">${esc(store.session(w.sessionId)?.title || '')}</span></li>`).join('')}</ul>` : (r.length ? '<p style="text-align:center">모두 맞았어요! 🎉</p>' : '')}
       <div class="stack" style="margin-top:12px">
-        ${wrong.length ? '<button type="button" class="btn primary big" id="again-wrong">틀린 단어 다시 풀기</button>' : ''}
-        <button type="button" class="btn big" id="back-setup">처음으로</button>
+        ${wrong.length ? '<button type="button" class="btn primary big" id="again-wrong">틀린 단어만 다시 하기</button>' : ''}
+        <button type="button" class="btn big ${wrong.length ? '' : 'primary'}" id="again-same">같은 설정으로 다시</button>
+        <button type="button" class="btn big" id="back-setup">설정으로 돌아가기</button>
       </div>
     </div>`;
   $('#back-setup').addEventListener('click', renderSetup);
+  $('#again-same').addEventListener('click', () => startSession(replay(), label, replay));
   const aw = $('#again-wrong');
-  if (aw) aw.addEventListener('click', () => startSession(wrong.map(x => x.w), '틀린 단어 연습'));
+  if (aw) aw.addEventListener('click', () => {
+    const again = () => orderWords(wrong, Q().order === 'seq' ? 'seq' : 'random', progFn);
+    startSession(again(), '틀린 단어 다시', again);
+  });
 }
 
 $('#btn-undo').addEventListener('click', () => pad.undo());
@@ -482,9 +724,6 @@ function renderSettings() {
       <label class="field">글자 모드 보여주는 시간: <b id="st-sec-v">${s.showSeconds}초</b>
         <input type="range" id="st-sec" min="1" max="5" step="0.5" value="${s.showSeconds}">
       </label>
-      <label class="field">한 번에 풀 단어 수
-        <select id="st-size">${[10, 20, 30, 50, 0].map(n => `<option value="${n}" ${s.sessionSize === n ? 'selected' : ''}>${n || '전체'}</option>`).join('')}</select>
-      </label>
     </div>
     <div class="panel stack">
       <h2>채점 방식</h2>
@@ -511,7 +750,6 @@ function renderSettings() {
 
   const sec = $('#st-sec');
   sec.addEventListener('input', () => { store.setSetting('showSeconds', +sec.value); $('#st-sec-v').textContent = sec.value + '초'; });
-  $('#st-size').addEventListener('change', e => store.setSetting('sessionSize', +e.target.value));
   $$('input[name=grader]').forEach(r => r.addEventListener('change', () => store.setSetting('grader', r.value)));
   $('#st-export').addEventListener('click', () => showExport(`russian-backup-${today()}.json`, store.exportAll()));
   $('#st-import').addEventListener('click', () => showImport(t => importText(t, renderSettings)));
