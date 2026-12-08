@@ -20,6 +20,8 @@ export const DEFAULT_SETTINGS = {
   practiceDay: 'day1',   // 연습장 회차 ('' = 자유 쓰기)
   practiceIdx: 0,
   practiceSize: 1,
+  speakAuto: true,       // 단어가 보이면 자동 발음
+  speakRate: 0.9,        // 읽는 속도
   grader: 'manual',      // 'manual' | 'vision' (준비 중)
   vision: { endpoint: '', model: '' },
   quiz: { ...DEFAULT_QUIZ }, // 마지막 퀴즈 출제 설정

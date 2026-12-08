@@ -5,6 +5,7 @@ import { scopeWords, buildQuiz, orderWords, questionCount, shuffle, MASTERED_BOX
 import { graders, getGrader } from './grader.js';
 import { ask, askText, notice, showExport, showImport, openModal } from './ui.js';
 import { readSpreadsheet, rowsToWords } from './sheet.js';
+import * as tts from './speech.js';
 import { streakInfo, dateKey, addDays, parseKey } from './streak.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -40,7 +41,7 @@ $$('.seg button').forEach(b => b.addEventListener('click', () => {
 }));
 
 function go(v) {
-  view = v;
+  view = v; tts.stop();
   $$('.tabbar button').forEach(b => b.classList.toggle('on', b.dataset.view === v));
   $$('.view').forEach(el => (el.hidden = el.id !== 'view-' + v));
   if (v === 'study') { if (!sess) renderSetup(); }
@@ -367,8 +368,27 @@ function startSession(queue, label, replay) {
 
 function cur() { return sess.queue[sess.i]; }
 
+/* ---------------- 발음 ---------------- */
+const RU_MISSING = '이 기기에 러시아어 음성이 없어요. 안드로이드: 설정 → 텍스트 음성 변환 → Google 음성 엔진 → 음성 데이터 설치 → 러시아어. 아이패드: 설정 → 손쉬운 사용 → 읽기 및 말하기 → 음성 → 러시아어.';
+let warnedVoice = false;
+function sayBtn(text, label = '🔊', cls = 'say') {
+  return `<button type="button" class="${cls}" data-say="${esc(text)}" aria-label="발음 듣기">${label}</button>`;
+}
+function say(text) {
+  if (!tts.supported()) return toast('이 브라우저는 발음 기능을 지원하지 않아요.');
+  if (tts.hasRussian() === false && !warnedVoice) { warnedVoice = true; toast(RU_MISSING); }
+  tts.speak(text, { rate: store.settings.speakRate || 0.9 });
+}
+function autoSay(text) { if (store.settings.speakAuto && tts.supported()) say(text); }
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-say]');
+  if (!b) return;
+  e.preventDefault(); e.stopPropagation();
+  say(b.dataset.say);
+});
+
 function showQuestion() {
-  clearTimeout(peekTimer);
+  clearTimeout(peekTimer); tts.stop();
   const { w } = cur();
   const s = store.settings, p = store.prog(w.id);
   sess.revealed = false;
@@ -391,7 +411,7 @@ function showQuestion() {
     pr.innerHTML = `
       <div class="label">뜻을 보고 러시아어로 쓰세요</div>
       <div class="q">${esc(w.ko)}</div>
-      <button type="button" class="link small" id="btn-hint">힌트 보기</button>
+      <div class="row center"><button type="button" class="link small" id="btn-hint">힌트 보기</button>${sayBtn(w.ru, '🔊 들어보기', 'link small')}</div>
       <div class="hint" id="hint" hidden>첫 글자: <b class="ru">${esc(stripStress(w.ru)[0])}</b> · ${stripStress(w.ru).replace(/[^\p{L}]/gu, '').length}글자${w.pron ? ` · 발음 ${esc(w.pron)}` : ''}</div>`;
     $('#btn-hint').addEventListener('click', e => { $('#hint').hidden = false; e.target.hidden = true; });
   } else {
@@ -411,8 +431,9 @@ function peek() {
   $('#btn-peek').disabled = true;
   pr.innerHTML = `
     <div class="label">잘 보고 기억하세요</div>
-    <div class="q ru">${esc(w.ru)}</div>
+    <div class="q ru">${esc(w.ru)} ${sayBtn(w.ru)}</div>
     <div class="timer"><i id="timer-i"></i></div>`;
+  autoSay(w.ru);
   const bar = $('#timer-i');
   bar.animate([{ transform: 'scaleX(1)' }, { transform: 'scaleX(0)' }], { duration: sec * 1000, easing: 'linear', fill: 'forwards' });
   if (cur().peeks === undefined) cur().peeks = 0;
@@ -443,10 +464,11 @@ async function reveal() {
   pr.classList.add('answer');
   pr.innerHTML = `
     <div class="label">정답</div>
-    <div class="q ru">${esc(w.ru)}</div>
+    <div class="q ru">${esc(w.ru)} ${sayBtn(w.ru)}</div>
     <div class="sub">${esc(w.ko)}${w.pron ? ` · <span class="small">[${esc(w.pron)}]</span>` : ''}</div>
     ${w.ex ? `<div class="ex"><span class="ru">${esc(w.ex)}</span>${w.exKo ? `<div class="muted small">${esc(w.exKo)}</div>` : ''}</div>` : ''}
     <div class="ai" id="ai" hidden></div>`;
+  autoSay(w.ru);
   pad.setFit(true); // 정답 칸 때문에 필기 영역이 줄어도 전체가 보이도록 축소·가운데 정렬
   requestAnimationFrame(() => pad.resize());
 
@@ -473,7 +495,7 @@ function grade(ok) {
 }
 
 function finish() {
-  clearTimeout(peekTimer);
+  clearTimeout(peekTimer); tts.stop();
   const r = sess.results;
   const right = r.filter(x => x.ok).length;
   const wrong = r.filter(x => !x.ok).map(x => x.w);
@@ -487,7 +509,7 @@ function finish() {
       <h2>${esc(label)} 결과</h2>
       <div class="summary-score">${pct(right, r.length)}%</div>
       <p class="muted" style="text-align:center;margin:0 0 12px">${r.length}문제 중 ${right}개 맞음${r.length < total ? ` · ${total - r.length}문제는 풀지 않음` : ''}</p>
-      ${wrong.length ? `<h3>틀린 단어 ${wrong.length}개</h3><ul class="list">${wrong.map(w => `<li><div class="w"><b>${esc(w.ru)}</b><div>${esc(w.ko)}</div></div><span class="badge">${esc(store.session(w.sessionId)?.title || '')}</span></li>`).join('')}</ul>` : (r.length ? '<p style="text-align:center">모두 맞았어요! 🎉</p>' : '')}
+      ${wrong.length ? `<h3>틀린 단어 ${wrong.length}개</h3><ul class="list">${wrong.map(w => `<li><div class="w"><b>${esc(w.ru)}</b><div>${esc(w.ko)}</div></div>${sayBtn(w.ru)}<span class="badge">${esc(store.session(w.sessionId)?.title || '')}</span></li>`).join('')}</ul>` : (r.length ? '<p style="text-align:center">모두 맞았어요! 🎉</p>' : '')}
       <div class="stack" style="margin-top:12px">
         ${wrong.length ? '<button type="button" class="btn primary big" id="again-wrong">틀린 단어만 다시 하기</button>' : ''}
         <button type="button" class="btn big ${wrong.length ? '' : 'primary'}" id="again-same">같은 설정으로 다시</button>
@@ -734,7 +756,7 @@ function sessionBlock(s) {
           const p = store.prog(w.id);
           return `<li>
             <div class="w"><b>${esc(w.ru)}</b><div>${esc(w.ko)}${w.ex ? ` · <i>${esc(w.ex)}</i>` : ''}</div></div>
-            <span class="badge">${p.box ? '박스 ' + p.box : '새'}</span>
+            ${sayBtn(w.ru)}<span class="badge">${p.box ? '박스 ' + p.box : '새'}</span>
             <button type="button" class="iconbtn" data-act="del-word" data-s="${esc(s.id)}" data-w="${esc(w.id)}" aria-label="삭제">🗑</button>
           </li>`;
         }).join('') || '<li class="muted">아직 단어가 없어요.</li>'}
@@ -862,6 +884,17 @@ function renderSettings() {
       </label>
     </div>
     <div class="panel stack">
+      <h2>발음 🔊</h2>
+      <label class="check toggle"><input type="checkbox" id="st-say-auto" ${s.speakAuto ? 'checked' : ''}><span>단어가 나오면 자동으로 발음 듣기<br><small class="muted">글자 모드는 단어를 보여줄 때, 뜻 모드는 정답을 볼 때</small></span></label>
+      <div class="field">읽는 속도
+        <div class="opts speed" style="margin-top:6px">
+          ${[[0.6, '천천히'], [0.9, '보통'], [1.1, '빠르게']].map(([v, l]) => `<button type="button" class="opt ${s.speakRate === v ? 'on' : ''}" data-rate="${v}">${l}</button>`).join('')}
+        </div>
+      </div>
+      <button type="button" class="btn" id="st-say-test">🔊 들어보기: Здравствуйте</button>
+      <p class="muted small" style="margin:0" id="st-say-info"></p>
+    </div>
+    <div class="panel stack">
       <h2>채점 방식</h2>
       ${Object.values(graders).map(g => `
         <label class="row" style="gap:10px"><input type="radio" name="grader" value="${g.id}" ${s.grader === g.id ? 'checked' : ''} ${g.available ? '' : 'disabled'}> ${esc(g.label)}</label>`).join('')}
@@ -886,6 +919,15 @@ function renderSettings() {
 
   const sec = $('#st-sec');
   sec.addEventListener('input', () => { store.setSetting('showSeconds', +sec.value); $('#st-sec-v').textContent = sec.value + '초'; });
+  $('#st-say-auto').addEventListener('change', e => store.setSetting('speakAuto', e.target.checked));
+  $$('[data-rate]').forEach(b => b.addEventListener('click', () => {
+    store.setSetting('speakRate', +b.dataset.rate);
+    $$('[data-rate]').forEach(x => x.classList.toggle('on', x === b));
+    say('Здравствуйте');
+  }));
+  $('#st-say-test').addEventListener('click', () => say('Здравствуйте'));
+  const info = () => { const el = $('#st-say-info'); if (!el) return; const h = tts.hasRussian(); el.textContent = !tts.supported() ? '이 브라우저는 발음 기능을 지원하지 않아요.' : h === false ? RU_MISSING : '기기에 들어 있는 러시아어 음성으로 읽어요. 음성이 기기에 설치돼 있으면 인터넷 없이도 돼요.'; };
+  info(); setTimeout(info, 800);
   $$('input[name=grader]').forEach(r => r.addEventListener('change', () => store.setSetting('grader', r.value)));
   $('#st-export').addEventListener('click', () => showExport(`russian-backup-${today()}.json`, store.exportAll()));
   $('#st-import').addEventListener('click', () => showImport(t => importText(t, renderSettings)));
@@ -1046,6 +1088,7 @@ function renderPractice(scrollToWord) {
       : '<span class="muted small">이 회차에 단어가 없어요.</span>';
     const w = words[idx];
     $('#fp-ref-ru').textContent = w ? w.ru : '—';
+    $('#fp-say').dataset.say = w ? w.ru : '';
     $('#fp-ref-ru').classList.toggle('blur', refHidden);
     $('#fp-ref-ko').textContent = w ? `${w.ko}${w.pron ? ' · ' + w.pron : ''}` : '';
     $('#fp-count').textContent = words.length ? `${idx + 1} / ${words.length}` : '';

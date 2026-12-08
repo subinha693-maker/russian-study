@@ -26,6 +26,7 @@ public class MainActivity extends Activity {
 
     private WebView web;
     private ValueCallback<Uri[]> fileCallback;
+    private TtsBridge tts;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -39,6 +40,11 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
         s.setTextZoom(100); // 시스템 글꼴 크기 때문에 화면이 깨지지 않도록
+        s.setMediaPlaybackRequiresUserGesture(false);
+
+        // 러시아어 발음: 웹에서 window.AndroidTTS 로 호출
+        tts = new TtsBridge(this);
+        web.addJavascriptInterface(tts, "AndroidTTS");
 
         final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
                 .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
@@ -103,6 +109,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onResume() { super.onResume(); web.onResume(); }
+
+    @Override
+    protected void onDestroy() { if (tts != null) tts.shutdown(); super.onDestroy(); }
 
     @Override
     public void onBackPressed() {

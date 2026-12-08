@@ -320,3 +320,13 @@ table.tbl td.num { text-align: right; font-variant-numeric: tabular-nums; white-
 .modal .sheet.wide { max-height: calc(100dvh - 32px); overflow-y: auto; }
 .imp-preview { max-height: 200px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; }
 .imp-preview td.ru { font-family: "Noto Serif", Georgia, serif; }
+
+/* 발음 버튼 */
+.say { border: 0; background: var(--surface-2); color: inherit; min-width: 40px; height: 40px; border-radius: 50%; font-size: 18px; line-height: 1; cursor: pointer; flex: none; vertical-align: middle; font-family: system-ui, sans-serif; font-weight: 400; }
+.say:active { background: var(--accent-soft); }
+.prompt .q .say { margin-left: 6px; position: relative; top: -2px; }
+.row.center { justify-content: center; gap: 14px; }
+.ref-word { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.ref-word .say { width: 36px; min-width: 36px; height: 36px; font-size: 16px; }
+.opts.speed { grid-template-columns: repeat(3, 1fr); }
+.opts.speed .opt { min-height: 48px; padding: 8px; text-align: center; justify-content: center; }
